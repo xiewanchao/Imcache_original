@@ -107,11 +107,10 @@ class RadixCache(BasePrefixCache):
         page_size: int,
         disable: bool = False,
         enable_kv_cache_events: bool = False,
-        model_config: ModelConfig = None,
-        tp_size: int = 1,
-        rank: int = 0,
-        world_size: int = 1,
         enable_lmcache_connector: bool = False,
+        tp_cache_group: torch.distributed.ProcessGroup = None,
+        model_config: ModelConfig = None,
+        parallel_sizes: dict = None,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -134,13 +133,40 @@ class RadixCache(BasePrefixCache):
         self.reset()
 
         if self.token_to_kv_pool_allocator is not None and enable_lmcache_connector:
+            assert tp_cache_group is not None
+            # pp currently not supported
+            assert parallel_sizes["pp_size"] <= 1
+            assert (
+                parallel_sizes["tp_size"]
+                == parallel_sizes["attn_dp_size"] * parallel_sizes["attn_tp_size"]
+            )
+
+            self.tp_group = tp_cache_group
+            self.tp_world_size = torch.distributed.get_world_size(group=self.tp_group)
+
+            if isinstance(self.token_to_kv_pool_allocator._kvcache, MHATokenToKVPool):
+                kv_pool = (
+                    self.token_to_kv_pool_allocator._kvcache.k_buffer
+                    + self.token_to_kv_pool_allocator._kvcache.v_buffer
+                )
+                k_pool = self.token_to_kv_pool_allocator._kvcache.k_buffer
+                v_pool = self.token_to_kv_pool_allocator._kvcache.v_buffer
+            elif isinstance(self.token_to_kv_pool_allocator._kvcache, MLATokenToKVPool):
+                kv_pool = self.token_to_kv_pool_allocator._kvcache.kv_buffer
+                k_pool = self.token_to_kv_pool_allocator._kvcache.kv_buffer
+                v_pool = []
+            else:
+                raise ValueError(
+                    f"get unsupported kv cache pool: {type(self.token_to_kv_pool_allocator._kvcache)}"
+                )
+
             self.lmcache_connector = LMCacheConnector(
                 sgl_config=model_config,
-                tp_size=tp_size,
-                rank=rank,
-                world_size=world_size,
-                k_pool=self.token_to_kv_pool_allocator._kvcache.k_buffer,
-                v_pool=self.token_to_kv_pool_allocator._kvcache.v_buffer,
+                tp_size=parallel_sizes["attn_tp_size"],
+                rank=parallel_sizes["attn_tp_rank"],
+                world_size=parallel_sizes["tp_size"],
+                k_pool=k_pool,
+                v_pool=v_pool,
             )
             self.writer_queue = queue.Queue()
             self.shutdown_event = threading.Event()
@@ -205,23 +231,25 @@ class RadixCache(BasePrefixCache):
             uncached_paged_aligned_len = len(key) - len(value)
             chunk_size = self.lmcache_connector.chunk_size()
             
-            if uncached_paged_aligned_len == 0:
+            if uncached_paged_aligned_len < chunk_size:
                 return MatchResult(
                     device_indices=value,
                     last_device_node=last_node,
                     last_host_node=last_node,
                 )
-            
-            if len(value) % chunk_size != 0:
-                prefix_padding_len = len(value) % chunk_size
-            else:
-                prefix_padding_len = 0
+            """
+                 [               sglang already cached part                 ]
+            key: [chunk_aligned_part] [page_aligned_part(prefix_padding_len)][unmatched_part]
+            val: [chunk_aligned_part] [page_aligned_part(prefix_padding_len)]
+                                      [              to be matched by lmcache               ]
+            """
+            prefix_padding_len = len(value) % chunk_size
             
             key_tokens = torch.tensor(key, device=self.device)
             
             if self.token_to_kv_pool_allocator.available_size() < uncached_paged_aligned_len:
                 self.evict(uncached_paged_aligned_len)
-            
+
             # Since the uncached tokens are page-aligned, we do not need to introduce kernel call
             token_prealloc_indices = self.token_to_kv_pool_allocator.alloc(uncached_paged_aligned_len)
             if token_prealloc_indices is None:
@@ -239,22 +267,35 @@ class RadixCache(BasePrefixCache):
                 slop_mapping,
                 offset=len(value) - prefix_padding_len,
             )
-            
-            if num_retrieved_tokens > 0:
-                self.token_to_kv_pool_allocator.free(token_prealloc_indices[(num_retrieved_tokens - prefix_padding_len):])
-            else:
-                self.token_to_kv_pool_allocator.free(token_prealloc_indices)
-                
+            # when TP worker get different num_retrieved_tokens, sglang forward will hang
+            num_retrieved_tokens = torch.tensor(num_retrieved_tokens, dtype=torch.int)
+            if self.tp_world_size > 1:
+                # synchrnoize TP workers to make the same update to radix cache
+                torch.distributed.all_reduce(
+                    num_retrieved_tokens,
+                    op=torch.distributed.ReduceOp.MIN,
+                    group=self.tp_group,
+                )
+            num_retrieved_tokens = num_retrieved_tokens.item()
+            # lmcache load also contains some part of sglang cached keys
+            num_retrieved_tokens = max(num_retrieved_tokens, prefix_padding_len)
+
+            lmcache_new_matched = num_retrieved_tokens - prefix_padding_len
+            assert lmcache_new_matched <= uncached_paged_aligned_len
+            assert lmcache_new_matched % self.page_size == 0
+
+            self.token_to_kv_pool_allocator.free(token_prealloc_indices[lmcache_new_matched :])
+
             # Get a new node for the retreived tokens
-            if num_retrieved_tokens > 0:
+            if lmcache_new_matched > 0:
                 new_node = TreeNode()
-                new_node.key = key[len(value):len(value) + (num_retrieved_tokens - prefix_padding_len)]
-                new_node.value = token_prealloc_indices[:num_retrieved_tokens - prefix_padding_len]
+                new_node.key = key[len(value):len(value) + lmcache_new_matched]
+                new_node.value = token_prealloc_indices[:lmcache_new_matched]
                 new_node.parent = last_node
-                last_node.children[self.get_child_key_fn(key[len(value):len(value) + (num_retrieved_tokens - prefix_padding_len)])] = new_node
+                last_node.children[self.get_child_key_fn(key[len(value):len(value) + lmcache_new_matched])] = new_node
                 last_node = new_node
-                value = torch.cat([value, token_prealloc_indices[:num_retrieved_tokens - prefix_padding_len]])
-                self.evictable_size_ += (num_retrieved_tokens - prefix_padding_len)
+                value = torch.cat([value, token_prealloc_indices[:lmcache_new_matched]])
+                self.evictable_size_ += lmcache_new_matched
                 self._record_store_event(last_node.parent)
                 self._record_store_event(last_node)
 

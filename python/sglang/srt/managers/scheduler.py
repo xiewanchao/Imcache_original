@@ -596,15 +596,26 @@ class Scheduler(
                 self.tree_cache = RadixCache(
                     req_to_token_pool=self.req_to_token_pool,
                     token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                    tp_cache_group=(
+                        self.attn_tp_cpu_group
+                        if self.server_args.enable_dp_attention
+                        else self.tp_cpu_group
+                    ),
                     page_size=self.page_size,
                     disable=server_args.disable_radix_cache,
                     enable_kv_cache_events=self.enable_kv_cache_events,
-                    model_config=self.model_config,
-                    tp_size=self.tp_size,
-                    rank=self.tp_rank,
-                    # TODO: set proper world size, now assume it's the same as tp_size
-                    world_size=self.tp_size,
                     enable_lmcache_connector=server_args.enable_lmcache_connector,
+                    model_config=self.model_config,
+                    parallel_sizes={
+                        "tp_size": self.tp_size,
+                        "tp_rank": self.tp_rank,
+                        "pp_size": self.pp_size,
+                        "pp_rank": self.pp_rank,
+                        "attn_dp_size": self.dp_size,
+                        "attn_dp_rank": self.attn_dp_rank,
+                        "attn_tp_size": self.attn_tp_size,
+                        "attn_tp_rank": self.attn_tp_rank,
+                    },
                 )
 
         self.decode_mem_cache_buf_multiplier = (
